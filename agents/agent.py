@@ -5,6 +5,7 @@ Routes requests between the financial analyst and communications agents,
 and provides read-only visibility into draft communication status.
 """
 
+import os
 import sys
 from pathlib import Path
 
@@ -78,6 +79,8 @@ root_agent = Agent(
                 server_params=StdioServerParameters(
                     command=_PYTHON,
                     args=[_MCP_SERVER],
+                    env={name: os.environ[name] for name in
+                         ("AR_DATABASE_PATH", "DRAFT_DATABASE_URL") if name in os.environ},
                 ),
             ),
             tool_filter=[

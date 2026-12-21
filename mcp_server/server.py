@@ -13,6 +13,7 @@ Or let the ADK agent launch it via StdioConnectionParams.
 """
 
 import functools
+import hashlib
 import hmac
 import json
 import logging
@@ -217,7 +218,8 @@ def _get_postgres_conn() -> Any:
 
 
 def _ensure_postgres_drafts_table(conn: Any) -> None:
-    """Create the durable Postgres table used for mutable draft state."""
+    """Create the durable Postgres tables once, including for older installations."""
+    conn.execute("SELECT pg_advisory_xact_lock(24092026)")
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS draft_communications (
@@ -234,7 +236,19 @@ def _ensure_postgres_drafts_table(conn: Any) -> None:
         )
         """
     )
+    _ensure_request_table(conn)
     conn.commit()
+
+
+def _ensure_request_table(conn: Any) -> None:
+    """Use a side table so existing drafts need no rewrite or synthetic keys."""
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS draft_requests (
+            customer_id TEXT NOT NULL, request_key TEXT NOT NULL,
+            fingerprint TEXT NOT NULL, draft_id TEXT NOT NULL UNIQUE,
+            PRIMARY KEY (customer_id, request_key)
+        )
+    """)
 
 
 def _approval_authorized(approver_id: str, approval_token: str) -> bool:
@@ -514,18 +528,22 @@ def save_draft_communication(
     subject: str,
     body: str,
     tone: str,
+    request_key: str | None = None,
 ) -> dict:
     """Save a draft collection communication for human review.
 
-    The draft is saved with status 'pending_review'. It cannot be sent
-    until a human explicitly approves it via approve_communication.
+    A new draft starts pending_review. Retrying a keyed save returns the
+    original status. This tool never approves or sends messages.
 
     Args:
         customer_id: The customer ID this communication is for.
         subject: The subject line of the communication.
         body: The full body text of the communication.
         tone: The tone used (e.g. 'direct', 'diplomatic', 'executive').
+        request_key: Opaque host-supplied intent ID. Leave unset for the ADK host.
     """
+    if request_key is not None and (not request_key.strip() or len(request_key) > 128):
+        return {"error": "Invalid draft request key."}
     source_conn = _get_conn()
     try:
         customer = source_conn.execute(
@@ -537,47 +555,59 @@ def save_draft_communication(
     finally:
         source_conn.close()
 
-    draft_id = f"DRAFT-{uuid.uuid4().hex[:8].upper()}"
-    created_at = datetime.now().astimezone().isoformat()
-    if _draft_database_url():
-        conn = _get_postgres_conn()
-        try:
+    draft_id = f"DRAFT-{uuid.uuid4().hex.upper()}"
+    postgres = bool(_draft_database_url())
+    conn = _get_postgres_conn() if postgres else _get_conn()
+    try:
+        if postgres:
             _ensure_postgres_drafts_table(conn)
-            conn.execute(
-                """
-                INSERT INTO draft_communications
-                    (draft_id, customer_id, subject, body, tone, status, created_at)
-                VALUES (%s, %s, %s, %s, %s, 'pending_review', %s)
-                """,
-                (draft_id, customer_id, subject, body, tone, created_at),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-    else:
-        conn = _get_conn()
-        try:
+        else:
             _ensure_drafts_table(conn)
-            conn.execute(
-                """
-                INSERT INTO DRAFT_COMMUNICATIONS
-                    (draft_id, customer_id, subject, body, tone, status, created_at)
-                VALUES (?, ?, ?, ?, ?, 'pending_review', ?)
-                """,
-                (draft_id, customer_id, subject, body, tone, created_at),
+            conn.execute("BEGIN IMMEDIATE")
+
+        if request_key is not None:
+            if not postgres:
+                _ensure_request_table(conn)
+            payload = json.dumps([subject, body, tone], separators=(",", ":"))
+            fingerprint = hashlib.sha256(payload.encode()).hexdigest()
+            claim = conn.execute(
+                """INSERT INTO draft_requests VALUES (%s, %s, %s, %s)
+                   ON CONFLICT (customer_id, request_key) DO NOTHING""" if postgres else
+                """INSERT INTO draft_requests VALUES (?, ?, ?, ?)
+                   ON CONFLICT (customer_id, request_key) DO NOTHING""",
+                (customer_id, request_key, fingerprint, draft_id),
             )
-            conn.commit()
-        finally:
-            conn.close()
-    return {
-        "draft_id": draft_id,
-        "status": "pending_review",
-        "message": (
-            f"Draft {draft_id} saved for customer {customer_id}. "
-            "An authenticated human must review it before any external "
-            "communication occurs."
-        ),
-    }
+            if claim.rowcount == 0:
+                prior = conn.execute(
+                    """SELECT r.fingerprint, r.draft_id, d.status FROM draft_requests r
+                       JOIN draft_communications d ON d.draft_id = r.draft_id
+                       WHERE r.customer_id = %s AND r.request_key = %s""" if postgres else
+                    """SELECT r.fingerprint, r.draft_id, d.status FROM draft_requests r
+                       JOIN draft_communications d ON d.draft_id = r.draft_id
+                       WHERE r.customer_id = ? AND r.request_key = ?""",
+                    (customer_id, request_key),
+                ).fetchone()
+                if not prior or prior["fingerprint"] != fingerprint:
+                    return {"error": "Draft intent conflict. Review the existing request."}
+                return {"draft_id": prior["draft_id"], "status": prior["status"],
+                        "replayed": True, "message": "Existing draft. No message sent."}
+
+        conn.execute(
+            """INSERT INTO draft_communications
+               (draft_id, customer_id, subject, body, tone, created_at)
+               VALUES (%s, %s, %s, %s, %s, %s)""" if postgres else
+            """INSERT INTO draft_communications
+               (draft_id, customer_id, subject, body, tone, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)""",
+            (draft_id, customer_id, subject, body, tone, datetime.now().astimezone().isoformat()),
+        )
+        conn.commit()
+        return {"draft_id": draft_id, "status": "pending_review", "replayed": False,
+                "message": f"Draft {draft_id} saved for customer {customer_id}. Human review required."}
+    finally:
+        conn.close()  # Rolls back any uncommitted reservation or read.
+
+
 
 
 @mcp.tool()
@@ -666,7 +696,7 @@ def approve_communication(
                 return {"error": f"Draft {draft_id} is already approved."}
             if status != "pending_review":
                 return {"error": f"Draft {draft_id} is not pending review."}
-            conn.execute(
+            updated = conn.execute(
                 """
                 UPDATE draft_communications
                 SET status = 'approved', reviewed_at = %s, approved_by = %s
@@ -674,6 +704,8 @@ def approve_communication(
                 """,
                 (reviewed_at, approver_id, draft_id),
             )
+            if updated.rowcount != 1:
+                return {"error": "Draft is no longer pending review."}
             conn.commit()
         finally:
             conn.close()
@@ -692,7 +724,7 @@ def approve_communication(
                 return {"error": f"Draft {draft_id} is already approved."}
             if status != "pending_review":
                 return {"error": f"Draft {draft_id} is not pending review."}
-            conn.execute(
+            updated = conn.execute(
                 """
                 UPDATE DRAFT_COMMUNICATIONS
                 SET status = 'approved', reviewed_at = ?, approved_by = ?
@@ -700,6 +732,8 @@ def approve_communication(
                 """,
                 (reviewed_at, approver_id, draft_id),
             )
+            if updated.rowcount != 1:
+                return {"error": "Draft is no longer pending review."}
             conn.commit()
         finally:
             conn.close()

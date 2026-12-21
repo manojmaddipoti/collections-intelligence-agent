@@ -61,6 +61,7 @@ def fake_bank_account() -> str:
 def build_schema(conn: sqlite3.Connection) -> None:
     """Create a fresh synthetic AR schema."""
     conn.executescript("""
+    DROP TABLE IF EXISTS draft_requests;
     DROP TABLE IF EXISTS DRAFT_COMMUNICATIONS;
     DROP TABLE IF EXISTS COLLECTION_CASES;
     DROP TABLE IF EXISTS PAYMENT_HISTORY;

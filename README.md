@@ -15,6 +15,9 @@ approval-gated actions, and auditable workflows.
 > All data in this project is synthetic. No real customer, vendor, invoice,
 > bank, tax, or payment data is used anywhere in this repository.
 
+**What happens if a draft saves but the reply is lost?** [Replay the request](#retrying-a-draft)
+to recover its original ID, including after human review. Approval never sends a message.
+
 ## Problem
 
 Finance teams spend significant manual effort reviewing AR aging reports,
@@ -102,6 +105,7 @@ This project intentionally has no email-sending tool.
 - [x] Orchestrator and human approval workflow
 - [x] Dockerfile for reproducible local demo
 - [x] Unit and MCP stdio integration tests
+- [x] Keyed draft replay, conflict detection and restart coverage
 - [x] ADK evaluation dataset and grading policy
 - [x] Structured tool logs, latency metrics, and trace hooks
 - [x] Cloud Run and CI/CD configuration
@@ -266,7 +270,7 @@ Relevant standards and tooling:
 | `get_ar_aging_report` | Aggregates open balances by aging bucket | Financial Analyst | Read-only |
 | `get_overdue_accounts` | Ranks overdue accounts by exposure | Financial Analyst | Returns business contact context only |
 | `get_collection_context` | Returns disputes and promise-to-pay history | Financial Analyst, Communications | Prevents context-blind collection actions |
-| `save_draft_communication` | Saves a draft with `pending_review` status | Communications | Validates customer ID; does not send |
+| `save_draft_communication` | Saves a draft with `pending_review` status | Communications | Validates customer ID; supports keyed retries; does not send |
 | `list_draft_communications` | Lists draft statuses | Orchestrator | Does not expose draft body by default |
 | `approve_communication` | Marks a pending draft as approved | Authenticated human workflow only | Per-user credential validation; records approver; never sends |
 
@@ -300,6 +304,36 @@ fixed reference date of `2026-06-20`, so aging buckets are reproducible.
 - Structured MCP logs never include tool arguments, prompt content, or the
   approval credential.
 - ADK runtime session files are ignored via `agents/.adk/`.
+
+## Retrying a draft
+
+The ADK host replaces any model-supplied key with an ID derived from app, user,
+session and invocation. The store scopes that ID to a customer. Each invocation
+can create one draft per customer. A new invocation is a **new intent**, not a
+retry. These identifiers are not authentication; this is a single-tenant demo.
+
+| Request | Store behavior |
+|---|---|
+| First keyed save | Atomically record the request and a pending draft |
+| Same customer, key and content | Return the original ID and current status, even after approval |
+| Same key, changed subject, body or tone | Return a conflict; no overwrite |
+| No key (legacy direct MCP caller) | Create a new draft each time |
+
+Direct clients must persist and reuse their own opaque `request_key` across
+retries. SQLite and PostgreSQL create a separate request table on first keyed
+use or initialization. Existing drafts remain valid and are not retroactively
+deduplicated. Back up both tables together. Reseeding the SQLite demo resets both.
+
+Run the [concurrency and rollback tests](tests/unit/test_draft_replay.py) and
+[stdio restart test](tests/integration/test_mcp_stdio.py) with:
+
+```sh
+python -m pytest -q tests/unit/test_draft_replay.py tests/integration/test_mcp_stdio.py
+```
+
+The PostgreSQL race test requires a disposable database named `draft_replay_test`
+and `TEST_DRAFT_POSTGRES`; it is skipped locally without that variable. The CI
+job supplies a disposable PostgreSQL service. No live LLM call is needed.
 
 ## Testing And Evaluation
 

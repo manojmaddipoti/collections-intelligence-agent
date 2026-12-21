@@ -97,6 +97,7 @@ async def test_all_tools_over_stdio(seeded_db: Path) -> None:
                     {
                         "customer_id": "CUST-0001",
                         "subject": "Integration test",
+                        "request_key": "stdio-intent",
                         "body": "Test body",
                         "tone": "direct",
                     },
@@ -133,3 +134,16 @@ async def test_all_tools_over_stdio(seeded_db: Path) -> None:
             )
             assert approved["approved_by"] == "reviewer@example.com"
             assert "No email or notice was sent" in approved["message"]
+
+    # Reopen a new process, replay the original request and verify durable approval.
+    async with stdio_client(params) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            args = {"customer_id": "CUST-0001", "subject": "Integration test",
+                    "request_key": "stdio-intent", "body": "Test body", "tone": "direct"}
+            retried = _payload(await session.call_tool("save_draft_communication", args))
+            assert retried["replayed"] and retried["draft_id"] == draft["draft_id"]
+            assert retried["status"] == "approved"
+            args["body"] = "changed"
+            assert "error" in _payload(await session.call_tool("save_draft_communication", args))
+            assert _payload(await session.call_tool("list_draft_communications", {}))["count"] == 1

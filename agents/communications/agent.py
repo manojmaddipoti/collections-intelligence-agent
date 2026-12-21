@@ -7,7 +7,11 @@ it has NO tool capable of actually sending an email or notice. Human
 approval is a hard gate enforced in code.
 """
 
+import hashlib
+import json
+import os
 import sys
+from typing import Any
 from pathlib import Path
 
 from google.adk.agents import Agent
@@ -62,7 +66,19 @@ Follow these rules:
   account is.
 """
 
+def bind_draft_intent(tool: Any, args: dict, tool_context: Any) -> dict | None:
+    """Allow one draft per customer per ADK invocation, ignoring model-provided keys."""
+    if tool.name == "save_draft_communication":
+        scope = [tool_context.session.app_name, tool_context.user_id,
+                 tool_context.session.id, tool_context.invocation_id]
+        if not all(scope):
+            return {"error": "Missing draft invocation context."}
+        args["request_key"] = hashlib.sha256(json.dumps(scope).encode()).hexdigest()
+    return None
+
+
 communications_agent = Agent(
+    before_tool_callback=bind_draft_intent,
     name="communications",
     model="gemini-3.5-flash",
     description=(
@@ -77,6 +93,8 @@ communications_agent = Agent(
                 server_params=StdioServerParameters(
                     command=_PYTHON,
                     args=[_MCP_SERVER],
+                    env={name: os.environ[name] for name in
+                         ("AR_DATABASE_PATH", "DRAFT_DATABASE_URL") if name in os.environ},
                 ),
             ),
             tool_filter=[
