@@ -18,6 +18,24 @@ approval-gated actions, and auditable workflows.
 **What happens if a draft saves but the reply is lost?** [Replay the request](#retrying-a-draft)
 to recover its original ID, including after human review. Approval never sends a message.
 
+## Four-minute walkthrough: a saved draft and a lost reply
+
+**AR pilot scenario.** Before rolling out to analysts, show how a service failure affects a customer reminder. With the development dependencies installed, run `python -m scripts.release_drill`. The drill seeds a disposable database; it never contacts Gemini, sends messages or redirects cloud traffic.
+
+```mermaid
+flowchart LR
+  A[AR analyst] --> B[ADK specialists]
+  B --> C[Scoped MCP tools]
+  C --> D[Pending draft and request key]
+  D --> E[Separate authenticated review]
+  C --> F[OpenTelemetry spans]
+```
+
+1. **0:00** Should we demand payment from CUST-0001? The seeded record has an open dispute. Refer to the dispute owner first. Compare an active promise on CUST-0002 with a broken one on CUST-0003.
+2. **1:00** Show the synthetic CUST-0003 draft. Green commits but the caller times out. Blue uses the same request key. Result: one pending draft. A changed payload and an unauthorized approval both fail.
+3. **2:00** Open `artifacts/drill.json`. Follow parent IDs from the failed canary to its successful save, then inspect the recovery branch. A timeout is not a database rollback.
+4. **3:00** Review the [release evidence, failure analysis and handoff](docs/release.md). Ten local checks passed. The historical six-case ADK run was separate; repeat it before proposing a release.
+
 ## Problem
 
 Finance teams spend significant manual effort reviewing AR aging reports,
@@ -104,6 +122,7 @@ This project intentionally has no email-sending tool.
 - [x] Communications agent
 - [x] Orchestrator and human approval workflow
 - [x] Dockerfile for reproducible local demo
+- [x] Local blue/green handler rehearsal and recovery trace in CI
 - [x] Unit and MCP stdio integration tests
 - [x] Keyed draft replay, conflict detection and restart coverage
 - [x] ADK evaluation dataset and grading policy
